@@ -435,6 +435,7 @@ const api = DEMO ? (() => {
     async update(id, f) { const { error } = await sb.from("padel_matches").update(f).eq("id", id); return error ? error.message : null; },
     async remove(m) {
       const paths = [m.frame_path, m.heatmap_path, m.positions_path].filter(Boolean);
+      if (m.owner) for (let n = 1; n <= 4; n++) paths.push(`${m.owner}/${m.id}/joueur_${n}.jpg`);
       if (paths.length) await sb.storage.from(BUCKET).remove(paths);
       await sb.from("padel_matches").delete().eq("id", m.id);
     },
@@ -506,7 +507,7 @@ const api = DEMO ? (() => {
 // ====================================================================== //
 const S = {
   tab: "bilan", sec: "resume", matches: [], cur: null, tr: null, lite: null, der: null, loadingPos: false,
-  sel: null, cmp: "partenaire", metric: "dpm", seek: null, poll: null, video: null, profils: [], prof: undefined,
+  sel: null, pickMode: false, picked: new Set(), cmp: "partenaire", metric: "dpm", seek: null, poll: null, video: null, profils: [], prof: undefined,
 };
 const profName = (id) => (id && S.profils.find((p) => p.id === id)?.nom) || null;
 const infos = (m) => {
@@ -544,7 +545,7 @@ function shell(on) {
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${t.icon}"/></svg>${t.label}</button>`).join("");
 }
 function go(tab, opts = {}) {
-  S.tab = tab;
+  S.tab = tab; S.pickMode = false; S.picked.clear();
   if (opts.sec) S.sec = opts.sec;
   if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
   stopPoll(); stopReplay();
@@ -590,21 +591,33 @@ async function viewList() {
     <div class="mhead"><div><h1>Mes matchs</h1>
       <div class="meta"><span>${done.length} analysé${done.length > 1 ? "s" : ""}</span><span>${fmtDur(tot) || "0 min"} de jeu suivies</span></div></div>
       <div class="row"><span class="badge b-soon" id="pcstate">PC…</span>
+        ${L.length ? `<button class="ghost" id="pickbtn">${S.pickMode ? "Terminer" : "Supprimer des matchs"}</button>` : ""}
         <label class="btn upbtn">Ajouter une vidéo<input type="file" id="upfile" accept="video/*" class="hidden"></label></div></div>
     <div id="upbox">${uploadHtml()}</div>
+    ${S.pickMode ? `<div class="card pickbar"><span class="grow">${S.picked.size ? `${S.picked.size} match${S.picked.size > 1 ? "s" : ""} sélectionné${S.picked.size > 1 ? "s" : ""}` : "Touche les matchs à supprimer"}</span>
+      <button class="danger" id="pickdel" ${S.picked.size ? "" : "disabled"}>Supprimer</button></div>` : ""}
     ${L.length ? `<div class="mlist">${L.map((m) => {
       const d = new Date(m.created_at), inf = infos(m);
-      return `<button class="mitem" data-open="${esc(m.id)}">
+      return `<button class="mitem ${S.pickMode ? "picking" : ""} ${S.picked.has(m.id) ? "picked" : ""}" ${S.pickMode ? `data-pick="${esc(m.id)}"` : `data-open="${esc(m.id)}"`}>
         <div class="mdate"><b>${d.getDate()}</b><span>${esc(d.toLocaleDateString("fr-FR", { month: "short" }))}</span></div>
         <div><div class="name">${esc(m.titre || m.fichier)}</div>
           <div class="muted">${esc(fmtDate(m.created_at))} · ${esc(fmtTime(m.created_at))}${m.duree_s ? " · " + fmtDur(m.duree_s) : ""}${inf.score ? ` · <span class="score">${esc(inf.score)}</span>` : ""}</div>
           ${m.statut === "en_cours" ? `<div class="pbar"><i style="width:${+m.progression || 0}%"></i></div>` : ""}
-          ${m.statut === "a_calibrer" ? `<div class="muted" style="color:#ffd16b">Touche pour placer les 4 coins du terrain</div>` : ""}
+          ${m.statut === "a_calibrer" ? `<div class="muted" style="color:#ffd16b">Touche pour calibrer le terrain</div>` : ""}
           ${m.statut === "erreur" && m.message ? `<div class="muted err">${esc(m.message)}</div>` : ""}</div>
         <span class="badge b-${esc(m.statut)}">${esc(STATUS[m.statut] || m.statut)}${m.statut === "en_cours" ? " " + (+m.progression || 0) + " %" : ""}</span></button>`;
     }).join("")}</div>` : `<div class="card center"><h2>Aucun match pour l'instant</h2>
       <p class="muted" style="margin-top:8px">Dépose une vidéo dans le dossier « Padel/a-analyser ». Elle apparaîtra ici dès que le PC l'aura prise en charge.</p></div>`}
     ${DEMO ? `<p class="note">Démo : données simulées. Le match « à calibrer » te permet d'essayer la pose des 4 coins.</p>` : ""}`;
+  if ($("pickbtn")) $("pickbtn").onclick = () => { S.pickMode = !S.pickMode; S.picked.clear(); viewList(); };
+  if ($("pickdel")) $("pickdel").onclick = () => {
+    const sel = S.matches.filter((m) => S.picked.has(m.id)), n = sel.length;
+    confirmDialog(`Supprimer ${n} match${n > 1 ? "s" : ""} ?`, "Les statistiques, cartes de chaleur, positions et photos des joueurs seront effacées de Supabase. Les copies sur ta Freebox et les vidéos sur ton PC ne sont pas touchées.", "Supprimer", async () => {
+      for (const m of sel) await api.remove(m);
+      if (S.cur && S.picked.has(S.cur.id)) { S.cur = null; store.set("padel-last", null); }
+      S.pickMode = false; S.picked.clear(); viewList();
+    });
+  };
   $("upfile").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) startUpload(f); };
   api.pc().then((pc) => { const b = $("pcstate"); if (!b) return; b.textContent = pc?.online ? "PC en ligne" : "PC hors ligne"; b.className = "badge " + (pc?.online ? "b-termine" : "b-soon"); }).catch(() => {});
   if (L.some((m) => m.statut !== "termine" && m.statut !== "erreur")) poll(() => { if (S.tab === "matchs" && !document.querySelector("dialog[open]")) viewList(); }, 15000);
@@ -639,7 +652,7 @@ function bindManage(m) {
     if (a === "edit") return editDialog(m);
     if (a === "recalib") { await api.update(m.id, { statut: "a_calibrer", message: null }); return openMatch(m.id); }
     if (a === "csv") { const u = await api.url(m.positions_path, true); if (u) location.href = u; return; }
-    if (a === "delete") return confirmDialog("Supprimer ce match ?", "Les statistiques, la carte de chaleur et les positions seront effacées de Supabase. Les fichiers archivés sur ton PC ou ta Freebox ne sont pas touchés.", "Supprimer", async () => {
+    if (a === "delete") return confirmDialog("Supprimer ce match ?", "Les statistiques, cartes de chaleur, positions et photos des joueurs seront effacées de Supabase. Les copies sur ta Freebox et les vidéos sur ton PC ne sont pas touchées.", "Supprimer", async () => {
       await api.remove(m); store.set("padel-last", null); S.cur = null; go("matchs");
     });
   }));
@@ -1587,8 +1600,9 @@ function editDialog(m) {
 // Événements
 // ====================================================================== //
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-tab],[data-sec],[data-player],[data-open],[data-seek],[data-metric],[data-bilan],[data-prof],[data-up]");
+  const b = e.target.closest("[data-tab],[data-sec],[data-player],[data-open],[data-seek],[data-metric],[data-bilan],[data-prof],[data-up],[data-pick]");
   if (!b) return;
+  if (b.dataset.pick) { const id = b.dataset.pick; S.picked.has(id) ? S.picked.delete(id) : S.picked.add(id); return viewList(); }
   if (b.dataset.prof !== undefined) { S.prof = b.dataset.prof || null; return viewProgress(); }
   if (b.dataset.up) return uploadAction(b.dataset.up);
   if (b.dataset.tab) return go(b.dataset.tab);
