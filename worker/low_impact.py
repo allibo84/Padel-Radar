@@ -22,6 +22,24 @@ def threads():
         return 4
 
 
+def set_priority(pid, cls=0x00004000):
+    """Change la priorite d'un processus Windows (BELOW_NORMAL par defaut)."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    h = k32.OpenProcess(0x0200 | 0x0400, False, pid)   # SET_INFORMATION | QUERY_INFORMATION
+    if not h:
+        return False
+    try:
+        return bool(k32.SetPriorityClass(h, cls))
+    finally:
+        k32.CloseHandle(h)
+
+
 def apply():
     global _applied
     if _applied:
@@ -35,8 +53,7 @@ def apply():
         try:
             import ctypes
             BELOW_NORMAL = 0x00004000
-            k32 = ctypes.windll.kernel32
-            k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL)
+            set_priority(os.getpid(), BELOW_NORMAL)
         except Exception:
             pass
     try:
@@ -47,6 +64,21 @@ def apply():
     try:
         import torch
         torch.set_num_threads(int(n))
+    except Exception:
+        pass
+
+
+def keep_awake(on=True):
+    """Empeche la mise en veille du PC (l'ecran peut s'eteindre) tant que on=True.
+    Par l'API Windows uniquement : aucun reglage d'alimentation n'est modifie.
+    A appeler depuis le fil principal (l'effet est lie au fil appelant)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(
+            ctypes.c_uint(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)))
     except Exception:
         pass
 

@@ -29,6 +29,11 @@ from pathlib import Path
 
 import low_impact
 low_impact.apply()   # priorite basse + threads limites, avant torch/cv2
+try:  # Avast intercepte le HTTPS : utiliser le magasin de certificats Windows
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
 
 import cv2
 from dotenv import load_dotenv
@@ -55,7 +60,7 @@ INBOX = Path(env("PADEL_INBOX", required=True))
 WORK = Path(env("PADEL_WORK", str(Path.home() / "padel_work")))
 ARCHIVE = env("PADEL_ARCHIVE", "")          # vide = supprimer la video apres analyse
 POLL = int(env("PADEL_POLL_S", "30"))
-STRIDE = int(env("PADEL_STRIDE", "2"))
+STRIDE = int(env("PADEL_STRIDE", "0"))      # 0 = auto (~12 images analysees / s)
 MODEL = env("PADEL_MODEL", "yolo11s.pt")
 DEVICE = env("PADEL_DEVICE", "0")           # 0 = carte NVIDIA, cpu = processeur
 ANNOTATE = env("PADEL_ANNOTATE", "0") == "1"  # video annotee gardee en local
@@ -83,6 +88,7 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(), logging.FileHandler(WORK / "worker.log", encoding="utf-8")],
 )
 log = logging.getLogger("padel")
+logging.getLogger("httpx").setLevel(logging.WARNING)   # pas une ligne par requete Supabase
 sb = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 
@@ -195,13 +201,14 @@ def register_video(f, state):
 
     try:
         dest = VIDEOS_DIR / f"{match_id}{f.suffix.lower()}"
-        shutil.copy2(f, dest)  # force aussi le telechargement complet depuis Drive
+        # meme disque : deplacement instantane (une video de 1 h 30 fait ~10 Go) ;
+        # autre disque / Drive : copie puis suppression de l'original
+        shutil.move(str(f), str(dest))
         jpg, w, h, duration = extract_frame(dest)
         frame_path = upload(f"{OWNER}/{match_id}/frame.jpg", jpg, "image/jpeg")
         update_match(match_id, frame_path=frame_path, frame_w=w, frame_h=h,
                      duree_s=round(duration, 1) if duration else None,
                      message="Clique les 4 coins du terrain sur la page web")
-        f.unlink()  # libere la place sur Drive (la video reste en copie locale)
         log.info(f"  -> pret pour la calibration (match {match_id})")
     except Exception as e:
         log.error(f"  -> echec : {e}")
@@ -284,7 +291,10 @@ def analyse_match(row):
 
         if RESULTS_ARCHIVE:  # ne fait jamais echouer l'analyse (erreurs gerees dedans)
             try:
-                ar.archive(out_dir, ar.default_name(match_id), RESULTS_ARCHIVE,
+                import re
+                titre = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_",
+                               str(row.get("titre") or Path(row["fichier"]).stem)).strip(" .")[:60]
+                ar.archive(out_dir, ar.default_name(f"{titre}_{match_id[:8]}"), RESULTS_ARCHIVE,
                            PENDING_ARCHIVE, log)
             except Exception:
                 log.error("Archive des resultats :\n" + traceback.format_exc())
@@ -319,6 +329,7 @@ def reset_interrupted():
 def main():
     log.info(f"Worker demarre - surveillance de : {INBOX}")
     state = load_state()
+    low_impact.keep_awake(True)   # pas de mise en veille tant que le worker tourne
     STATE["enregistres"] = state["enregistres"]   # meme dict, partage avec le serveur d'envoi
     reset_interrupted()
     if UPLOAD_ON:

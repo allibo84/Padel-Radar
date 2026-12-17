@@ -62,6 +62,7 @@ SERVICE_DIST = 6.95     # distance filet -> ligne de service (m)
 ZONE_VOLEE_MAX = 4.0        # < 4 m du filet  = volee
 ZONE_TRANSITION_MAX = 7.0   # 4 a 7 m         = transition, au-dela = fond
 
+ANALYSE_HZ = 12.4      # images analysees par seconde quand --stride 0 (auto)
 MAX_SPEED = 8.0         # m/s, au-dela un deplacement est considere comme une erreur
 ALIGN_DEPTH = 1.5       # partenaires "alignes" si moins de 1.5 m d'ecart en profondeur
 
@@ -259,7 +260,7 @@ def collect_thumbs(thumbs, frame, assigned, dets):
         bw, bh = b[2] - b[0], b[3] - b[1]
         if bh < 40 or b[0] < 3 or b[1] < 3 or b[2] > w - 3 or b[3] > h - 3:
             continue
-        if any(o is not d and _iou(b, o["box"]) > 0.02 for o in dets):
+        if any(o["box"] is not b and _iou(b, o["box"]) > 0.02 for o in dets):
             continue
         score = bh * min(bw, bh) * d["conf"] ** 2
         if thumbs[s] is not None and thumbs[s][0] >= score:
@@ -343,16 +344,22 @@ def process_video(args, corners_px=None, progress_cb=None):
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     frame_idx = start_frame
+    if not args.stride or int(args.stride) <= 0:   # auto : ~12 images analysees par seconde
+        args.stride = max(1, int(round(fps / ANALYSE_HZ)))
+    args.stride = int(args.stride)
+    print(f"Video {fps:.2f} i/s -> 1 image sur {args.stride} analysee ({fps / args.stride:.1f} par s)")
     n_to_do = max(1, (end_frame - start_frame) // args.stride)
     done = 0
 
     while frame_idx < end_frame:
+        if (frame_idx - start_frame) % args.stride != 0:
+            if not cap.grab():          # image sautee : decodee mais pas convertie (3x plus rapide)
+                break
+            frame_idx += 1
+            continue
         ok, frame = cap.read()
         if not ok:
             break
-        if (frame_idx - start_frame) % args.stride != 0:
-            frame_idx += 1
-            continue
         t = frame_idx / fps
         sample_times.append(t)
 
@@ -718,7 +725,8 @@ def main():
     ap.add_argument("--model", default="yolo11s.pt", help="modele YOLO (yolo11n/s/m.pt...)")
     ap.add_argument("--conf", type=float, default=0.35, help="seuil de confiance de detection")
     ap.add_argument("--imgsz", type=int, default=1280, help="taille d'image pour YOLO")
-    ap.add_argument("--stride", type=int, default=2, help="analyser 1 image sur N")
+    ap.add_argument("--stride", type=int, default=0,
+                    help="analyser 1 image sur N (0 = auto, ~12 par seconde quel que soit le nb d'i/s)")
     ap.add_argument("--start", type=float, default=0.0, help="debut de l'analyse (s)")
     ap.add_argument("--max-seconds", type=float, default=None, help="duree max analysee (s)")
     ap.add_argument("--device", default=None, help="0 = 1re carte NVIDIA, cpu = processeur")
@@ -740,6 +748,7 @@ def main():
     Path(args.out).mkdir(parents=True, exist_ok=True)
 
     print("Analyse en cours...")
+    low_impact.keep_awake(True)   # pas de mise en veille pendant l'analyse
     records, sample_times, meta = process_video(args)
     if not sample_times:
         sys.exit("Aucune image analysee.")
