@@ -502,6 +502,46 @@ const api = DEMO ? (() => {
   };
 })();
 
+// ---------- résultats ouverts depuis un fichier (archive Freebox ou dossier du PC) ----------
+// Rien n'est envoyé : le match n'existe que dans cette page, le temps de la consulter.
+const LOCAL = [];
+{
+  const idOf = (a) => (typeof a === "string" ? a : a?.id);
+  const loc = (a) => { const id = idOf(a); return id ? LOCAL.find((x) => x.id === id) : null; };
+  const wrap = (k, fn) => { const f = api[k].bind(api); api[k] = async (...a) => { const l = loc(a[0]); return l ? fn(l, ...a) : f(...a); }; };
+  const list0 = api.list.bind(api);
+  api.list = async () => [...LOCAL.map((m) => ({ ...m })), ...(await list0())];
+  wrap("get", (l) => ({ ...l }));
+  wrap("positions", (l) => l._tr);
+  wrap("saveInfos", (l, m, inf) => { l.infos = inf; m.infos = inf; });
+  wrap("thumbs", () => [null, null, null, null]);
+  wrap("remove", (l) => { LOCAL.splice(LOCAL.indexOf(l), 1); });
+  wrap("update", (l, id, f) => { Object.assign(l, f); return null; });
+  const url0 = api.url.bind(api);
+  api.url = async (path, ...a) => (typeof path === "string" && path.startsWith("blob:") ? path : url0(path, ...a));
+}
+async function openLocalFiles(files) {
+  let stats = null, tr = null, heat = null, name = "";
+  for (const f of files) {
+    const n = f.name.toLowerCase();
+    try {
+      if (n.endsWith(".json")) { stats = JSON.parse(await f.text()); name ||= f.name; }
+      else if (n.includes("positions") || n.endsWith(".csv") || n.endsWith(".gz")) tr = await parsePositions(await f.arrayBuffer());
+      else if (n.endsWith(".png") || n.endsWith(".jpg")) heat = URL.createObjectURL(f);
+    } catch (e) { console.warn("fichier illisible", f.name, e); }
+  }
+  if (!stats && tr) stats = analyse(tr);
+  if (!stats || !stats.joueurs) return "Choisis au moins le fichier stats.json ou positions.csv d'un match.";
+  const vid = stats.meta?.video ? String(stats.meta.video).split(/[\\/]/).pop() : name;
+  const d = files[0]?.lastModified ? new Date(files[0].lastModified) : new Date();
+  const m = { id: "local-" + Date.now(), titre: "Archive · " + vid, fichier: vid, statut: "termine", progression: 100, created_at: d.toISOString(),
+    duree_s: stats.duree_analysee_s, stats, infos: null, heatmap_path: heat, _isLocal: true, _tr: tr };
+  LOCAL.unshift(m);
+  S.matches = []; S.cur = null; S.sec = "resume";
+  go("bilan", { id: m.id });
+  return null;
+}
+
 // ====================================================================== //
 // État
 // ====================================================================== //
@@ -596,6 +636,10 @@ async function viewList() {
     <div id="upbox">${uploadHtml()}</div>
     ${S.pickMode ? `<div class="card pickbar"><span class="grow">${S.picked.size ? `${S.picked.size} match${S.picked.size > 1 ? "s" : ""} sélectionné${S.picked.size > 1 ? "s" : ""}` : "Touche les matchs à supprimer"}</span>
       <button class="danger" id="pickdel" ${S.picked.size ? "" : "disabled"}>Supprimer</button></div>` : ""}
+    <details class="card" style="margin-bottom:12px"><summary style="cursor:pointer;font-weight:600">Ouvrir un résultat archivé (Freebox ou PC)</summary>
+      <p class="muted" style="margin:8px 0">Choisis dans le dossier d'un match <b>stats.json</b>, <b>positions.csv</b> et si tu veux <b>heatmaps.png</b>. Le match s'affiche ici sans rien envoyer.</p>
+      <label class="ghost upbtn" style="border:1px solid var(--line)">Choisir les fichiers<input type="file" id="localfiles" multiple accept=".json,.csv,.gz,.png,.jpg" class="hidden"></label>
+      <p class="err" id="localerr"></p></details>
     ${L.length ? `<div class="mlist">${L.map((m) => {
       const d = new Date(m.created_at), inf = infos(m);
       return `<button class="mitem ${S.pickMode ? "picking" : ""} ${S.picked.has(m.id) ? "picked" : ""}" ${S.pickMode ? `data-pick="${esc(m.id)}"` : `data-open="${esc(m.id)}"`}>
@@ -609,6 +653,7 @@ async function viewList() {
     }).join("")}</div>` : `<div class="card center"><h2>Aucun match pour l'instant</h2>
       <p class="muted" style="margin-top:8px">Dépose une vidéo dans le dossier « Padel/a-analyser ». Elle apparaîtra ici dès que le PC l'aura prise en charge.</p></div>`}
     ${DEMO ? `<p class="note">Démo : données simulées. Le match « à calibrer » te permet d'essayer la pose des 4 coins.</p>` : ""}`;
+  $("localfiles").onchange = async (e) => { const err = await openLocalFiles([...e.target.files]); if (err && $("localerr")) $("localerr").textContent = err; };
   if ($("pickbtn")) $("pickbtn").onclick = () => { S.pickMode = !S.pickMode; S.picked.clear(); viewList(); };
   if ($("pickdel")) $("pickdel").onclick = () => {
     const sel = S.matches.filter((m) => S.picked.has(m.id)), n = sel.length;
@@ -637,6 +682,9 @@ async function openMatch(id) {
 }
 
 function manageBlock(m) {
+  if (m._isLocal) return `<div class="card" style="margin-top:22px;display:grid;gap:12px"><h3>Résultat ouvert depuis un fichier</h3>
+    <p class="muted">Il n'est affiché que sur cet appareil, rien n'a été envoyé. Il disparaît quand tu fermes la page.</p>
+    <div class="row"><button class="ghost" data-act="edit">Score et joueurs</button><button class="ghost" data-act="close">Fermer ce résultat</button></div></div>`;
   return `<div class="card" style="margin-top:22px;display:grid;gap:12px">
     <h3>Gérer ce match</h3>
     <div class="muted">Fichier : ${esc(m.fichier)}</div>
@@ -651,6 +699,7 @@ function bindManage(m) {
     const a = b.dataset.act;
     if (a === "edit") return editDialog(m);
     if (a === "recalib") { await api.update(m.id, { statut: "a_calibrer", message: null }); return openMatch(m.id); }
+    if (a === "close") { await api.remove(m); S.cur = null; S.matches = []; store.set("padel-last", null); return go("matchs"); }
     if (a === "csv") { const u = await api.url(m.positions_path, true); if (u) location.href = u; return; }
     if (a === "delete") return confirmDialog("Supprimer ce match ?", "Les statistiques, cartes de chaleur, positions et photos des joueurs seront effacées de Supabase. Les copies sur ta Freebox et les vidéos sur ton PC ne sont pas touchées.", "Supprimer", async () => {
       await api.remove(m); store.set("padel-last", null); S.cur = null; go("matchs");
@@ -879,7 +928,7 @@ async function viewBilan(id) {
   }
   if (!S.cur || S.cur.id !== m.id) {
     try { m = await api.get(m.id) || m; } catch { /* on garde la version de la liste */ }
-    m._hasInfosCol = !DEMO && Object.prototype.hasOwnProperty.call(m, "infos");
+    m._hasInfosCol = !DEMO && !m._isLocal && Object.prototype.hasOwnProperty.call(m, "infos");
     S.cur = m; S.tr = null; S.lite = null; S.der = null; S.sel = infos(m).moi;
     store.set("padel-last", m.id);
     loadPositions(m);
@@ -912,7 +961,7 @@ function renderBilan() {
     </div>
     <div class="subnav" role="tablist">${SECTIONS.map((x) => `<button role="tab" data-sec="${x.id}" class="${x.id === sec ? "on" : ""}" aria-selected="${x.id === sec}">${x.label}${x.soon ? `<span class="soon">bientôt</span>` : ""}</button>`).join("")}</div>
     <div id="secbody"></div>
-    ${DEMO ? `<p class="note">Démo : match simulé, aucune vraie donnée.</p>` : ""}
+    ${DEMO && !m._isLocal ? `<p class="note">Démo : match simulé, aucune vraie donnée.</p>` : ""}
     ${manageBlock(m)}`;
   if ($("pick")) $("pick").onchange = (e) => viewBilan(e.target.value);
   const body = $("secbody");
@@ -1077,7 +1126,7 @@ function secPlacement() {
         <div class="grid g2 tiles">
           ${tile("Distance moyenne au filet", nf(p.distance_moyenne_au_filet_m, 1), "m")}
           ${tile("Montées au filet", d ? nf(d.montees.length) : "–", "")}
-          ${tile("Côté occupé", esc(side), "")}
+          ${tile("Côté occupé (vu par le joueur)", esc(side), "")}
           ${tile("Temps détecté", nf(p.presence_pct), "%")}
         </div></div></div>
     ${posNote()}
@@ -1134,6 +1183,9 @@ function secPhysique() {
       ${tile("Vitesse max", nf(p.vitesse_max_kmh, 1), "km/h")}
       ${tile("Accélérations", d ? nf(d.sprints) : "–", "> 14 km/h")}
     </div>
+    ${S.cur.stats?.temps_de_jeu_s != null ? `<div class="grid g2 tiles" style="margin-top:12px">
+      ${tile("Temps de jeu effectif", fmtDur(S.cur.stats.temps_de_jeu_s) || "–", "")}
+      ${tile("Pauses entre les points", fmtDur(S.cur.stats.pauses_s) || "0 min", "")}</div>` : ""}
     ${posNote()}
     <div class="split" style="margin-top:14px">
       <div class="card"><div class="row" style="justify-content:space-between"><h3>Intensité minute par minute</h3><span class="muted">mètres par minute</span></div>
@@ -1253,7 +1305,7 @@ function drawHeat() {
   }
 }
 async function heatImageFallback() {
-  const box = $("heatimg"); if (!box || S.loadingPos || DEMO) return;
+  const box = $("heatimg"); if (!box || S.loadingPos || (DEMO && !S.cur?._isLocal)) return;
   const u = await api.url(S.cur.heatmap_path);
   if (u && $("heatimg")) $("heatimg").outerHTML = `<img src="${esc(u)}" alt="Cartes de chaleur des 4 joueurs" style="width:100%;border-radius:10px">`;
 }
@@ -1569,7 +1621,7 @@ function editDialog(m) {
         <select id="fp${s}" aria-label="Profil du joueur ${s + 1}">${opts(s)}</select>
         <input id="fn${s}" class="hidden" placeholder="Prénom du nouveau joueur" autocomplete="off"></div>
       <label class="me"><input type="radio" name="fm" value="${s}" ${s === inf.moi ? "checked" : ""}>moi</label></div>`).join("")}
-    <p class="note" style="margin:0">${!DEMO && !m._hasInfosCol ? "En attendant la mise à jour de Supabase, ces réglages restent sur cet appareil." : ""}</p>
+    <p class="note" style="margin:0">${!DEMO && !m._isLocal && !m._hasInfosCol ? "En attendant la mise à jour de Supabase, ces réglages restent sur cet appareil." : ""}</p>
     <div class="row" style="justify-content:flex-end"><button class="ghost" type="button" id="fc">Annuler</button><button class="btn" type="submit">Enregistrer</button></div></form>`;
   d.showModal();
   api.thumbs(m).then((th) => th.forEach((u, s) => { if (u && $("fav" + s)) $("fav" + s).innerHTML = avatar(s, u, 52, m); })).catch(() => {});
