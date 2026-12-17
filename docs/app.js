@@ -753,11 +753,11 @@ async function viewCalib(m) {
         : `<h2>Repères placés</h2><p class="muted" style="margin-top:4px">Ajoute des points le long des lignes si l'image est déformée (grand angle), sinon valide.</p>`;
       $("cbtns").innerHTML = (cur ? `<button class="ghost" id="cskip" style="border-color:#ffd16b;color:#ffd16b">Pas visible sur l'image</button>` : "") +
         `<button class="ghost" id="cundo" ${C.hist.length ? "" : "disabled"}>Annuler le dernier</button>` +
-        (nPts() >= 4 ? `<button class="ghost" id="clines">Lignes (facultatif)</button>` : "");
+        (nPts() >= 4 ? `<button class="${cur ? "ghost" : "btn"}" id="clines">Ajouter des points sur les lignes</button>` : "");
     } else {
       const L = LINES.find((l) => l.id === C.line);
       $("cstep").innerHTML = `<span class="muted">Lignes, facultatif</span><h2 style="margin-top:4px">${L.label}</h2>
-        <p class="muted" style="margin-top:4px">Touche 3 à 6 points répartis le long de cette ligne, surtout là où elle paraît courbée.</p>
+        <p class="muted" style="margin-top:4px">Touche l'image en 3 à 6 endroits le long de cette ligne (surtout là où elle paraît courbée), puis choisis la ligne suivante. Les repères ne bougent plus pendant cette étape.</p>
         <div class="who" style="margin-top:10px">${LINES.map((l) => `<button class="chip ${l.id === C.line ? "on" : ""}" data-line="${l.id}">${l.label.replace("Ligne de ", "").replace("Ligne ", "")}${C.lignes[l.id]?.length ? ` · ${C.lignes[l.id].length}` : ""}</button>`).join("")}</div>`;
       $("cbtns").innerHTML = `<button class="ghost" id="cundo" ${C.hist.length ? "" : "disabled"}>Annuler le dernier</button><button class="ghost" id="cback">Retour aux repères</button>`;
     }
@@ -771,7 +771,7 @@ async function viewCalib(m) {
       if (h[0] === "skip") C.skipped.delete(h[1]); else if (h[0] === "pt") delete C.pts[h[1]]; else if (h[0] === "line") C.lignes[h[1]].pop();
       ui(); draw();
     };
-    if ($("clines")) $("clines").onclick = () => { C.step = "lignes"; ui(); draw(); };
+    if ($("clines")) $("clines").onclick = () => { C.step = "lignes"; ui(); draw(); box.scrollIntoView({ behavior: "smooth", block: "start" }); };
     if ($("cback")) $("cback").onclick = () => { C.step = "points"; ui(); draw(); };
     $("cstep").querySelectorAll("[data-line]").forEach((b) => { b.onclick = () => { C.line = b.dataset.line; ui(); draw(); }; });
   }
@@ -781,6 +781,8 @@ async function viewCalib(m) {
     const c = canvas.getContext("2d"); c.scale(dpr, dpr);
     const X = ([u, v]) => [u * r.width, v * r.height];
     for (const [id, arr] of Object.entries(C.lignes)) {
+      const on = id === C.line && C.step === "lignes";
+      if (arr.length > 1) { c.beginPath(); arr.forEach((q, i) => { const [x, y] = X(q); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.strokeStyle = on ? LIME : AMBER; c.lineWidth = 2; c.globalAlpha = 0.7; c.stroke(); c.globalAlpha = 1; }
       arr.forEach((q) => { const [x, y] = X(q); c.beginPath(); c.arc(x, y, 6, 0, 7); c.fillStyle = id === C.line && C.step === "lignes" ? LIME : AMBER; c.fill(); c.lineWidth = 2; c.strokeStyle = "#000a"; c.stroke(); });
     }
     for (const L of LANDMARKS) {
@@ -802,10 +804,12 @@ async function viewCalib(m) {
   }
   const pos = (e) => { const r = box.getBoundingClientRect(); return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)]; };
   function nearest(p) {
-    const r = box.getBoundingClientRect(); let best = null, bd = 28;
+    // étape repères : on peut déplacer les repères ; étape lignes : seulement les points de la ligne en cours,
+    // avec une zone de prise plus petite pour pouvoir poser des points serrés ou proches d'un coin
+    const r = box.getBoundingClientRect(); let best = null, bd = C.step === "points" ? 28 : 12;
     const test = (q, ref) => { const d = Math.hypot((q[0] - p[0]) * r.width, (q[1] - p[1]) * r.height); if (d < bd) { bd = d; best = ref; } };
-    for (const [id, q] of Object.entries(C.pts)) test(q, ["pt", id]);
-    for (const [id, arr] of Object.entries(C.lignes)) arr.forEach((q, i) => test(q, ["line", id, i]));
+    if (C.step === "points") for (const [id, q] of Object.entries(C.pts)) test(q, ["pt", id]);
+    else (C.lignes[C.line] || []).forEach((q, i) => test(q, ["line", C.line, i]));
     return best;
   }
   box.addEventListener("pointerdown", (e) => {
