@@ -1,0 +1,8 @@
+# Installer d'abord PyTorch avec CUDA depuis https://pytorch.org (pour la carte NVIDIA)
+ultralytics>=8.3
+opencv-python>=4.9
+numpy
+scipy
+matplotlib
+supabase>=2.4
+python-dotenv

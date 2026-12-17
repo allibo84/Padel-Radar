@@ -1,0 +1,266 @@
+"""
+tracking.py - suivi des 4 joueurs (version 2) + cache des detections.
+
+Ameliorations par rapport au suivi "par proximite" :
+  - couleur des tenues (histogramme du torse) dans le cout d'association :
+    deux joueurs qui se croisent ne s'echangent plus ;
+  - saut maximal 4 m (au lieu de 8 m) ;
+  - un joueur perdu n'est repris que si la couleur correspond, du cote de son partenaire ;
+  - pas 3 joueurs du meme cote plus de 2 s si l'un d'eux y est arrive par un saut
+    (un changement de cote en marchant reste autorise) ;
+  - pieds coupes par le bas de l'image : position re-estimee avec la taille du joueur,
+    sinon marquee douteuse (pieds = 2).
+
+Le cache (detections.npz) contient pour chaque image analysee les boites YOLO, la
+confiance et le descripteur couleur : le suivi et les stats peuvent etre rejoues en
+quelques secondes sans refaire l'analyse video (padel_tracker.py --rejouer DOSSIER).
+"""
+
+import math
+
+import cv2
+import numpy as np
+
+NET_Y = 10.0
+COURT_W, COURT_L = 10.0, 20.0
+MAX_SPEED = 8.0
+MAX_JUMP = 4.0          # m, deplacement maximal accepte entre deux observations
+LOST_S = 1.5            # s sans observation -> joueur "perdu"
+W_COLOR = 3.0           # poids de la couleur (1 unite de distance couleur = 3 m)
+REACQ_COLOR = 0.40      # distance couleur maximale pour reprendre un joueur perdu
+SIDE_VIOL_S = 2.0       # 3 joueurs du meme cote plus de 2 s -> on corrige
+JUMP_MEMORY_S = 10.0
+DESC_DIM = 8 * 3 + 4
+PARTNER = [1, 0, 3, 2]
+
+
+# --------------------------------------------------------------------------- #
+def descriptor(frame, box):
+    """Histogramme couleur du torse (teinte x saturation + luminosite), normalise."""
+    h_img, w_img = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    xa, xb = int(max(0, x1 + 0.25 * bw)), int(min(w_img, x2 - 0.25 * bw))
+    ya, yb = int(max(0, y1 + 0.15 * bh)), int(min(h_img, y1 + 0.50 * bh))
+    if xb - xa < 3 or yb - ya < 3:
+        return None
+    hsv = cv2.cvtColor(frame[ya:yb, xa:xb], cv2.COLOR_BGR2HSV)
+    hs = cv2.calcHist([hsv], [0, 1], None, [8, 3], [0, 180, 0, 256]).ravel()
+    v = cv2.calcHist([hsv], [2], None, [4], [0, 256]).ravel()
+    d = np.concatenate([hs / max(hs.sum(), 1), v / max(v.sum(), 1)]) / 2.0
+    return d.astype(np.float32)
+
+
+def color_dist(a, b):
+    if a is None or b is None:
+        return 0.3
+    bc = float(np.sum(np.sqrt(np.clip(a, 0, None) * np.clip(b, 0, None))))
+    return math.sqrt(max(0.0, 1.0 - min(bc, 1.0)))
+
+
+def _iou(a, b):
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / u if u > 0 else 0.0
+
+
+# --------------------------------------------------------------------------- #
+class PlayerTracker:
+    def __init__(self, calib=None, frame_h=None, n=4):
+        self.n = n
+        self.calib = calib
+        self.frame_h = frame_h
+        self.last = [None] * n
+        self.last_t = [None] * n
+        self.hist = [None] * n
+        self.box_h = [None] * n         # hauteur de boite recente (pieds visibles)
+        self.box_h_t = [None] * n
+        self.jump_t = [-1e9] * n        # dernier saut / reprise
+        self.forced_lost = [False] * n
+        self.viol_since = None
+        self.ready = False
+        self.stats = {"reprises": 0, "corrections_cote": 0, "pieds_estimes": 0,
+                      "pieds_douteux": 0}
+
+    # -- initialisation : 2 joueurs de chaque cote --------------------------------
+    def _init(self, dets, t):
+        near = sorted([d for d in dets if d["y"] < NET_Y], key=lambda d: -d["conf"])[:2]
+        far = sorted([d for d in dets if d["y"] >= NET_Y], key=lambda d: -d["conf"])[:2]
+        if len(near) < 2 or len(far) < 2:
+            return [None] * self.n
+        order = sorted(near, key=lambda d: d["x"]) + sorted(far, key=lambda d: d["x"])
+        for s, d in enumerate(order):
+            self._accept(s, d, t)
+        self.ready = True
+        return list(order)
+
+    def _accept(self, s, d, t, jumped=False):
+        self.last[s] = (d["x"], d["y"])
+        self.last_t[s] = t
+        self.forced_lost[s] = False
+        if jumped:
+            self.jump_t[s] = t
+        if d.get("desc") is not None and not d.get("overlap"):
+            if self.hist[s] is None:
+                self.hist[s] = d["desc"].copy()
+            elif d["conf"] >= 0.5:
+                self.hist[s] = 0.95 * self.hist[s] + 0.05 * d["desc"]
+        if not d.get("cut"):
+            self.box_h[s] = d["box"][3] - d["box"][1]
+            self.box_h_t[s] = t
+
+    def _fix_feet(self, s, d, t):
+        """Pieds coupes par le bas de l'image : on re-estime avec la taille recente."""
+        if not d.get("cut"):
+            d["pieds"] = 0
+            return
+        if self.calib is not None and self.box_h[s] and t - self.box_h_t[s] < 5.0:
+            x1, y1, x2, _ = d["box"]
+            foot = np.array([[(x1 + x2) / 2, y1 + self.box_h[s]]], dtype=np.float64)
+            try:
+                cx, cy = self.calib.to_court(foot)[0]
+                if np.isfinite(cx) and np.isfinite(cy):
+                    d["x"] = float(np.clip(cx, 0, COURT_W))
+                    d["y"] = float(np.clip(cy, 0, COURT_L))
+                    d["pieds"] = 1
+                    self.stats["pieds_estimes"] += 1
+                    return
+            except Exception:
+                pass
+        d["pieds"] = 2
+        self.stats["pieds_douteux"] += 1
+
+    def _partner_half(self, s, t):
+        p = PARTNER[s]
+        if self.last[p] is None or self.forced_lost[p] or t - self.last_t[p] > 3.0:
+            return None
+        return self.last[p][1] < NET_Y
+
+    def update(self, dets, t):
+        for d in dets:
+            if self.frame_h:
+                d["cut"] = d["box"][3] >= self.frame_h - 3
+        if not self.ready:
+            return self._init(dets, t)
+        assigned = [None] * self.n
+        if not dets:
+            return assigned
+        from scipy.optimize import linear_sum_assignment
+
+        big = 1e6
+        cost = np.full((self.n, len(dets)), big)
+        kind = np.zeros((self.n, len(dets)), dtype=np.int8)   # 1 = suivi, 2 = reprise
+        for s in range(self.n):
+            if self.last[s] is None:
+                continue
+            lx, ly = self.last[s]
+            dt = max(t - self.last_t[s], 1e-3)
+            allowed = min(MAX_SPEED * dt + 1.0, MAX_JUMP)
+            lost = self.forced_lost[s] or dt > LOST_S
+            ph = self._partner_half(s, t)
+            for j, d in enumerate(dets):
+                dist = math.hypot(d["x"] - lx, d["y"] - ly)
+                cd = color_dist(self.hist[s], d.get("desc"))
+                if dist <= allowed and not self.forced_lost[s]:
+                    cost[s, j] = dist + W_COLOR * cd
+                    kind[s, j] = 1
+                elif lost and cd < REACQ_COLOR and (ph is None or (d["y"] < NET_Y) == ph):
+                    cost[s, j] = 3.0 + W_COLOR * cd + 0.1 * dist
+                    kind[s, j] = 2
+        rows, cols = linear_sum_assignment(cost)
+        for s, j in zip(rows, cols):
+            if cost[s, j] >= big:
+                continue
+            d = dict(dets[j])
+            self._fix_feet(s, d, t)
+            jumped = kind[s, j] == 2 or math.hypot(d["x"] - self.last[s][0],
+                                                   d["y"] - self.last[s][1]) > 2.0
+            if kind[s, j] == 2:
+                self.stats["reprises"] += 1
+            self._accept(s, d, t, jumped=jumped)
+            assigned[s] = d
+        self._check_sides(t, assigned)
+        return assigned
+
+    def _check_sides(self, t, assigned):
+        live = [s for s in range(self.n) if self.last[s] is not None and not self.forced_lost[s]
+                and t - self.last_t[s] < 1.0]
+        near = [s for s in live if self.last[s][1] < NET_Y]
+        far = [s for s in live if self.last[s][1] >= NET_Y]
+        crowd = near if len(near) >= 3 else far if len(far) >= 3 else None
+        if crowd is None:
+            self.viol_since = None
+            return
+        if self.viol_since is None:
+            self.viol_since = t
+            return
+        if t - self.viol_since < SIDE_VIOL_S:
+            return
+        # l'intrus : celui dont le partenaire est de l'autre cote ET arrive par un saut
+        cands = [s for s in crowd if PARTNER[s] not in crowd and t - self.jump_t[s] < JUMP_MEMORY_S]
+        if not cands:
+            return
+        s = max(cands, key=lambda k: self.jump_t[k])
+        self.forced_lost[s] = True
+        assigned[s] = None
+        self.viol_since = None
+        self.stats["corrections_cote"] += 1
+
+
+# --------------------------------------------------------------------------- #
+# Cache des detections
+# --------------------------------------------------------------------------- #
+class DetectionCache:
+    def __init__(self):
+        self.t, self.frame, self.rows = [], [], []
+
+    def add(self, frame_idx, t, dets):
+        k = len(self.t)
+        self.t.append(t)
+        self.frame.append(frame_idx)
+        for d in dets:
+            desc = d.get("desc")
+            if desc is None:
+                desc = np.full(DESC_DIM, np.nan, np.float32)
+            self.rows.append(np.concatenate([[k], d["box"], [d["conf"]], desc]).astype(np.float32))
+
+    def save(self, path, meta):
+        rows = np.stack(self.rows) if self.rows else np.zeros((0, 6 + DESC_DIM), np.float32)
+        np.savez_compressed(path, t=np.array(self.t, np.float64), frame=np.array(self.frame, np.int64),
+                            rows=rows.astype(np.float16 if False else np.float32),
+                            meta=np.array([meta.get("fps", 0), meta.get("stride", 0),
+                                           meta.get("debut_s", 0), meta.get("w", 0),
+                                           meta.get("h", 0)], np.float64))
+
+
+def load_cache(path):
+    z = np.load(path)
+    t, frame, rows, m = z["t"], z["frame"], z["rows"], z["meta"]
+    per = [[] for _ in range(len(t))]
+    for r in rows:
+        desc = r[6:]
+        per[int(r[0])].append({"box": r[1:5].astype(np.float64), "conf": float(r[5]),
+                               "desc": None if np.isnan(desc).any() else desc})
+    meta = {"fps": float(m[0]), "stride": int(m[1]), "debut_s": float(m[2]),
+            "w": int(m[3]), "h": int(m[4])}
+    return t, frame, per, meta
+
+
+def court_dets(raw, calib):
+    """Boites YOLO -> detections sur le terrain (pieds en metres)."""
+    if not raw:
+        return []
+    boxes = np.array([d["box"] for d in raw])
+    feet = np.stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]], axis=1)
+    court = calib.to_court(feet)
+    out = []
+    for d, (cx, cy), fp in zip(raw, court, feet):
+        if -1.0 <= cx <= COURT_W + 1.0 and -1.5 <= cy <= COURT_L + 1.5:
+            out.append({"x": float(np.clip(cx, 0, COURT_W)), "y": float(np.clip(cy, 0, COURT_L)),
+                        "conf": d["conf"], "box": d["box"], "px": fp, "desc": d.get("desc")})
+    out = sorted(out, key=lambda d: -d["conf"])[:6]
+    for i, a in enumerate(out):
+        a["overlap"] = any(_iou(a["box"], b["box"]) > 0.05 for k, b in enumerate(out) if k != i)
+    return out

@@ -1,0 +1,24 @@
+# Secrets
+.env
+*.env
+!.env.example
+
+# Videos et modeles (trop lourds pour GitHub)
+*.mp4
+*.mov
+*.m4v
+*.avi
+*.mkv
+*.pt
+
+# Resultats et fichiers de travail
+*_analyse/
+padel_work/
+calibration.json
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
