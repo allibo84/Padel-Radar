@@ -231,7 +231,8 @@ class CourtCalib:
         }
         if report:
             d.update({k: report[k] for k in ("erreur_m", "points", "lignes", "points_ignores",
-                                             "points_de_lignes_ignores", "modeles_essayes_rms_px")
+                                             "points_de_lignes_ignores", "modeles_essayes_rms_px",
+                                             "points_echanges", "rms_avant_echange_px")
                       if k in report})
         return d
 
@@ -512,12 +513,55 @@ def clicks_from_json(data, size):
     return lm, line_pts
 
 
+SWAP_TRIGGER_PX = 15.0    # au-dela, on cherche deux reperes cliques l'un pour l'autre
+
+
 def fit_from_clicks(lm, line_pts, size):
     pts = [(LANDMARKS[i][0], LANDMARKS[i][1], v) for i, v in enumerate(lm)
            if v not in (None, "skip")]
     lns = [(LINES[j][0], LINES[j][1], LINES[j][2], line_pts[j]) for j in range(len(LINES))
            if line_pts[j]]
-    return fit_calibration(pts, lns, size)
+    calib, report = fit_calibration(pts, lns, size)
+    bad = report["erreur_m"]["rms_clics_px"]
+    if bad <= SWAP_TRIGGER_PX or len(pts) < 6:
+        return calib, report
+    # Clics tres incoherents : souvent deux reperes cliques dans le mauvais ordre
+    # (ex. pied du filet droit <-> T de service proche). On classe chaque echange de deux
+    # clics avec une homographie rapide, puis on refait le calcul complet pour les 3 meilleurs.
+    import cv2 as _cv2
+    P_m = np.array([p[1] for p in pts], np.float64)
+    P_px = np.array([p[2] for p in pts], np.float64)
+
+    def quick(px):
+        Hq, _ = _cv2.findHomography(P_m, px, 0)
+        if Hq is None:
+            return 1e9
+        pr = _cv2.perspectiveTransform(P_m.reshape(-1, 1, 2), Hq).reshape(-1, 2)
+        r = np.sort(np.hypot(*(pr - px).T))
+        return float(np.mean(r[:-1]))          # on tolere un clic aberrant
+    cands = []
+    for a in range(len(pts)):
+        for b in range(a + 1, len(pts)):
+            q = P_px.copy(); q[[a, b]] = q[[b, a]]
+            cands.append((quick(q), a, b))
+    cands.sort()
+    best = None
+    for _, a, b in cands[:3]:
+        q = list(pts)
+        q[a] = (pts[a][0], pts[a][1], pts[b][2])
+        q[b] = (pts[b][0], pts[b][1], pts[a][2])
+        try:
+            c2, r2 = fit_calibration(q, lns, size)
+        except Exception:
+            continue
+        score = r2["erreur_m"]["rms_clics_px"] + 5.0 * len(r2["points_ignores"])
+        if best is None or score < best[0]:
+            best = (score, c2, r2, (pts[a][0], pts[b][0]))
+    if best and best[2]["erreur_m"]["rms_clics_px"] < min(SWAP_TRIGGER_PX, 0.5 * bad):
+        _, calib, report, pair = best
+        report["points_echanges"] = list(pair)
+        report["rms_avant_echange_px"] = round(bad, 2)
+    return calib, report
 
 
 def fit_from_web(data, size):
@@ -579,6 +623,9 @@ def draw_check(frame, calib, report=None):
         n_ign = len(report.get("points_ignores", [])) + report.get("points_de_lignes_ignores", 0)
         if n_ign:
             lines.append(f"{n_ign} clic(s) aberrant(s) ignore(s) (en rouge)")
+        if report.get("points_echanges"):
+            a, b = report["points_echanges"]
+            lines.append(f"Corrige : clics inverses '{a}' <-> '{b}'")
         sus = e.get("points_suspects", [])
         if sus:
             lines.append("ATTENTION > 30 cm : " + ascii_txt(", ".join(sus))[:90])

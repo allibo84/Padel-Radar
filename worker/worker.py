@@ -326,7 +326,25 @@ def reset_interrupted():
         update_match(r["id"], statut="pret", message="Analyse relancee apres interruption")
 
 
+def single_instance():
+    """Un seul worker a la fois (demarrage automatique + lancement a la main)."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    h = k32.CreateMutexW(None, False, "Local\\PadelRadarWorker")
+    if k32.GetLastError() == 183:      # ERROR_ALREADY_EXISTS
+        return False
+    STATE["mutex"] = h                 # garde le verrou tant que le processus vit
+    return True
+
+
 def main():
+    if not single_instance():
+        log.warning("Un autre worker Padel Radar tourne deja : celui-ci attend (nouvel essai dans 1 min).")
+        time.sleep(30)
+        sys.exit(3)
     log.info(f"Worker demarre - surveillance de : {INBOX}")
     state = load_state()
     low_impact.keep_awake(True)   # pas de mise en veille tant que le worker tourne

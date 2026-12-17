@@ -63,6 +63,7 @@ ZONE_VOLEE_MAX = 4.0        # < 4 m du filet  = volee
 ZONE_TRANSITION_MAX = 7.0   # 4 a 7 m         = transition, au-dela = fond
 
 ANALYSE_HZ = 12.4      # images analysees par seconde quand --stride 0 (auto)
+EMB_EVERY = 6          # apparence ReID calculee 1 image analysee sur 6 (~2 par seconde)
 MAX_SPEED = 8.0         # m/s, au-dela un deplacement est considere comme une erreur
 ALIGN_DEPTH = 1.5       # partenaires "alignes" si moins de 1.5 m d'ecart en profondeur
 
@@ -249,13 +250,21 @@ def _iou(a, b):
     return inter / ua if ua > 0 else 0.0
 
 
-def collect_thumbs(thumbs, frame, assigned, dets):
+def collect_thumbs(thumbs, frame, assigned, dets, tracker=None, t=None):
     """Garde, pour chaque joueur, l'image ou il est le mieux visible : grande boite,
-    confiance elevee, aucune autre personne qui le chevauche, pas coupe par le bord."""
+    confiance elevee, aucune autre personne qui le chevauche, pas coupe par le bord.
+    Avec le suivi : seulement quand la piste est stable (pas de saut/reprise depuis 3 s)
+    et que la tenue ressemble a celle memorisee pour ce joueur (evite qu'un joueur
+    proche, tres grand a l'image, soit pris pour la vignette d'un autre)."""
     h, w = frame.shape[:2]
     for s, d in enumerate(assigned):
         if d is None:
             continue
+        if tracker is not None and t is not None:
+            if t - tracker.jump_t[s] < 3.0 or tracker.hist[s] is None:
+                continue
+            if tk.color_dist(tracker.hist[s], d.get("desc")) > 0.25:
+                continue
         b = d["box"]
         bw, bh = b[2] - b[0], b[3] - b[1]
         if bh < 40 or b[0] < 3 or b[1] < 3 or b[2] > w - 3 or b[3] > h - 3:
@@ -269,6 +278,44 @@ def collect_thumbs(thumbs, frame, assigned, dets):
         x1, y1 = int(max(0, b[0] - mx)), int(max(0, b[1] - my))
         x2, y2 = int(min(w, b[2] + mx)), int(min(h, b[3] + my))
         thumbs[s] = (score, frame[y1:y2, x1:x2].copy())
+
+
+def _crop(frame, b):
+    h, w = frame.shape[:2]
+    bw, bh = b[2] - b[0], b[3] - b[1]
+    mx, my = 0.25 * bw, 0.12 * bh
+    x1, y1 = int(max(0, b[0] - mx)), int(max(0, b[1] - my))
+    x2, y2 = int(min(w, b[2] + mx)), int(min(h, b[3] + my))
+    return frame[y1:y2, x1:x2].copy()
+
+
+def collect_group(best, frame, assigned, dets, tracker, t):
+    """Meilleure image ou les 4 joueurs sont visibles ensemble, suivis de facon stable,
+    sans chevauchement ni coupure : les 4 vignettes viennent alors de la MEME image,
+    donc de 4 personnes differentes a coup sur."""
+    h, w = frame.shape[:2]
+    if any(d is None for d in assigned):
+        return
+    side = [d["y"] < tk.NET_Y for d in assigned]     # 2 contre 2, partenaires ensemble
+    if not (side[0] == side[1] and side[2] == side[3] and side[0] != side[2]):
+        return
+    if min(abs(d["y"] - tk.NET_Y) for d in assigned) < 1.0:   # pas pendant un croisement au filet
+        return
+    sizes = []
+    for s, d in enumerate(assigned):
+        b = d["box"]
+        if t - tracker.jump_t[s] < 3.0 or d.get("overlap") or d.get("cut"):
+            return
+        if b[0] < 3 or b[1] < 3 or b[2] > w - 3 or b[3] > h - 3:
+            return
+        if any(o["box"] is not b and _iou(b, o["box"]) > 0.02 for o in dets):
+            return
+        sizes.append(b[3] - b[1])
+    score = min(sizes)
+    if best[0] is None or score > best[0]:
+        best[0] = score
+        best[1] = [_crop(frame, d["box"]) for d in assigned]
+        best[2] = t
 
 
 def save_thumbs(thumbs, out_dir, height=200):
@@ -337,8 +384,14 @@ def process_video(args, corners_px=None, progress_cb=None):
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     slots = tk.PlayerTracker(calib=calib, frame_h=vid_h)
     cache = tk.DetectionCache()
+    cutdet = tk.CutDetector()
+    cut_times = []
+    import reid as _reid
+    reid_model = _reid.from_env()           # actif si osnet_x0_25_msmt17.pt est present
     want_thumbs = bool(getattr(args, "vignettes", False))
     thumbs = [None] * 4
+    thumbs_secours = [None] * 4    # sans exigence de stabilite, si rien de mieux
+    groupe = [None, None, None]    # (taille min, 4 recadrages, instant) : meme image
     writer = None
     records, sample_times = [], []
 
@@ -372,13 +425,22 @@ def process_video(args, corners_px=None, progress_cb=None):
             for b, c in zip(boxes, confs):
                 raw.append({"box": b.astype(np.float64), "conf": float(c),
                             "desc": tk.descriptor(frame, b)})
-        cache.add(frame_idx, t, raw)
+        cut = cutdet.update(frame)              # coupure de montage / fondu au noir
+        if cut:
+            cut_times.append(t)
         # on garde les personnes dont les pieds sont sur le terrain (+ petite marge)
         dets = tk.court_dets(raw, calib)
+        if reid_model is not None and dets and not cut and done % EMB_EVERY == 0:
+            for d, e in zip(dets, reid_model.embed(frame, [d["box"] for d in dets])):
+                d["emb"] = e
+                d["src"]["emb"] = e             # garde dans le cache (rejeu)
+        cache.add(frame_idx, t, raw, cut)
 
-        assigned = slots.update(dets, t)
+        assigned = slots.update(dets, t, cut=cut)
         if want_thumbs:
-            collect_thumbs(thumbs, frame, assigned, dets)
+            collect_thumbs(thumbs, frame, assigned, dets, slots, t)
+            collect_thumbs(thumbs_secours, frame, assigned, dets)
+            collect_group(groupe, frame, assigned, dets, slots, t)
         for s, d in enumerate(assigned):
             if d is not None:
                 records.append({
@@ -387,6 +449,7 @@ def process_video(args, corners_px=None, progress_cb=None):
                     "x_m": round(d["x"], 3), "y_m": round(d["y"], 3),
                     "px": round(float(d["px"][0]), 1), "py": round(float(d["px"][1]), 1),
                     "conf": round(d["conf"], 3), "pieds": d.get("pieds", 0),
+                    "emb": d.get("emb"),
                 })
 
         if args.annotate:
@@ -418,11 +481,24 @@ def process_video(args, corners_px=None, progress_cb=None):
     cap.release()
     if writer:
         writer.release()
+    # noms definitifs par l'apparence (coupures, changements de cote, joueurs repris)
+    t_groupe = round(groupe[2], 3) if groupe[1] is not None else None
+    avant = {id(r): r["slot"] for r in records if t_groupe is not None and r["t"] == t_groupe}
+    ident = finish_identities(records, cut_times)
     if want_thumbs:
-        save_thumbs(thumbs, args.out)
+        if groupe[1] is not None:      # 4 personnes differentes garanties
+            print(f"Vignettes : image commune a {groupe[2]:.1f} s (plus petit joueur {groupe[0]:.0f} px)")
+            ordre = list(groupe[1])
+            apres = {avant[id(r)]: r["slot"] for r in records if id(r) in avant}
+            if sorted(apres) == [0, 1, 2, 3] and sorted(apres.values()) == [0, 1, 2, 3]:
+                for old, new in apres.items():
+                    ordre[new] = groupe[1][old]
+            save_thumbs([(0, c) for c in ordre], args.out)
+        else:
+            save_thumbs([a if a is not None else b for a, b in zip(thumbs, thumbs_secours)], args.out)
     meta = {"video": str(args.video), "fps": fps, "stride": args.stride,
             "debut_s": args.start, "images_analysees": len(sample_times),
-            "suivi": slots.stats}
+            "suivi": slots.stats, "identites": ident}
     try:  # cache pour rejouer le suivi sans refaire l'analyse video
         cache.save(str(Path(args.out) / "detections.npz"),
                    {"fps": fps, "stride": args.stride, "debut_s": args.start, "w": vid_w, "h": vid_h})
@@ -676,6 +752,21 @@ img{{width:100%;border-radius:8px}} .meta{{color:#999;font-size:13px}}
     Path(path).write_text(doc, encoding="utf-8")
 
 
+def finish_identities(records, cut_times):
+    """Renomme les morceaux de suivi par l'apparence, puis retire les vecteurs ReID."""
+    import identites
+    try:
+        rep_ = identites.relabel(records, cut_times)
+    except Exception as e:          # jamais bloquant : on garde les noms du suivi
+        rep_ = {"identites": f"erreur, noms du suivi gardes : {e}"}
+    for r in records:
+        r.pop("emb", None)
+        r["joueur"] = PLAYER_NAMES[r["slot"]]
+    records.sort(key=lambda r: (r["t"], r["slot"]))
+    print(f"Identites : {rep_}")
+    return rep_
+
+
 def write_outputs(records, sample_times, meta, out_dir):
     out = Path(out_dir)
     times, P, D = build_tracks(records, sample_times)
@@ -695,22 +786,24 @@ def replay(src_dir, calib_path=None, out_dir=None):
     out.mkdir(parents=True, exist_ok=True)
     calib_path = Path(calib_path or src / "calibration.json")
     calib = cc.CourtCalib.from_json(json.loads(calib_path.read_text(encoding="utf-8")))
-    t_arr, frames, per, cm = tk.load_cache(src / "detections.npz")
+    t_arr, frames, per, cm, cuts = tk.load_cache(src / "detections.npz", with_cuts=True)
     if calib.size is None:
         calib.size = (cm["w"], cm["h"])
     tr = tk.PlayerTracker(calib=calib, frame_h=cm["h"])
     records = []
-    for fi, t, raw in zip(frames, t_arr, per):
-        assigned = tr.update(tk.court_dets(raw, calib), float(t))
+    cut_times = [float(t) for t, c in zip(t_arr, cuts) if c]
+    for fi, t, raw, cut in zip(frames, t_arr, per, cuts):
+        assigned = tr.update(tk.court_dets(raw, calib), float(t), cut=bool(cut))
         for s_, d in enumerate(assigned):
             if d is not None:
                 records.append({"frame": int(fi), "t": round(float(t), 3), "slot": s_,
                                 "joueur": PLAYER_NAMES[s_], "x_m": round(d["x"], 3),
                                 "y_m": round(d["y"], 3), "px": round(float(d["px"][0]), 1),
                                 "py": round(float(d["px"][1]), 1), "conf": round(d["conf"], 3),
-                                "pieds": d.get("pieds", 0)})
+                                "pieds": d.get("pieds", 0), "emb": d.get("emb")})
+    ident = finish_identities(records, cut_times)
     meta = {"video": str(src), "fps": cm["fps"], "stride": cm["stride"], "debut_s": cm["debut_s"],
-            "images_analysees": len(t_arr), "suivi": tr.stats, "rejeu": True}
+            "images_analysees": len(t_arr), "suivi": tr.stats, "identites": ident, "rejeu": True}
     return write_outputs(records, [float(x) for x in t_arr], meta, out), out
 
 
