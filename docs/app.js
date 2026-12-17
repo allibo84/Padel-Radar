@@ -349,10 +349,10 @@ function courtPhoto() {
   const P = [[150, 690], [1130, 690], [880, 250], [400, 250]];
   g.fillStyle = "#2a5d9c"; g.beginPath(); P.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.fill();
   g.strokeStyle = "#e8eef5"; g.lineWidth = 4; g.stroke();
-  const lerp = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
-  const at = (u, v) => { const L = lerp(P[0], P[3], v), Rr = lerp(P[1], P[2], v); return lerp(L, Rr, u); };
+  const Hc = homography([[0, 0, ...P[0]], [10, 0, ...P[1]], [10, 20, ...P[2]], [0, 20, ...P[3]]]);
+  const at = (u, v) => Hc(u * 10, v * 20);
   const line = (a, b) => { g.beginPath(); g.moveTo(...a); g.lineTo(...b); g.stroke(); };
-  g.lineWidth = 3; line(at(0, .17), at(1, .17)); line(at(0, .72), at(1, .72)); line(at(.5, .17), at(.5, .72));
+  g.lineWidth = 3; line(at(0, 3.05 / 20), at(1, 3.05 / 20)); line(at(0, 16.95 / 20), at(1, 16.95 / 20)); line(at(.5, 3.05 / 20), at(.5, 16.95 / 20));
   g.strokeStyle = "#dfe6ee"; g.lineWidth = 6; line(at(0, .5), at(1, .5));
   g.fillStyle = "#ffffff22"; g.fillRect(380, 120, 520, 130);
   return c.toDataURL("image/jpeg", 0.8);
@@ -753,6 +753,25 @@ const LINES = [
   { id: "laterale_g", label: "Bord gauche du terrain", a: [0, 0], b: [0, 20] },
   { id: "laterale_d", label: "Bord droit du terrain", a: [10, 0], b: [10, 20] },
 ];
+// Homographie terrain (m) -> image (0..1) par moindres carrés, pour l'aperçu des lignes
+function homography(pairs) {
+  if (pairs.length < 4) return null;
+  const A = [], b = [];
+  for (const [x0, y0, u, v] of pairs) {
+    const x = x0 / 20, y = y0 / 20;
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); b.push(v);
+  }
+  const M = Array.from({ length: 8 }, (_, i) => [...Array.from({ length: 8 }, (_, j) => A.reduce((a, r) => a + r[i] * r[j], 0)), A.reduce((a, r, k) => a + r[i] * b[k], 0)]);
+  for (let c = 0; c < 8; c++) {
+    let piv = c; for (let r = c + 1; r < 8; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    if (Math.abs(M[piv][c]) < 1e-12) return null;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = 0; r < 8; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k < 9; k++) M[r][k] -= f * M[c][k]; }
+  }
+  const h = M.map((r, i) => r[8] / r[i]);
+  return (x0, y0) => { const x = x0 / 20, y = y0 / 20, w = h[6] * x + h[7] * y + 1; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+}
 const V1_ORDER = ["fond_proche_g", "fond_proche_d", "fond_loin_d", "fond_loin_g"];
 function calibFrom(prev) {
   if (!prev) return null;
@@ -791,12 +810,13 @@ async function viewCalib(m) {
   app.innerHTML = `<div class="mhead"><div><h1>Calibration</h1><div class="meta"><span>${esc(m.titre || m.fichier)}</span></div></div></div>
     <div class="calgrid">
       <div><div class="calib" id="box"><img id="cimg" alt="Image du terrain" draggable="false"><canvas id="ccv"></canvas></div>
-        <p class="note">Touche l'image pour placer le repère, fais glisser un point pour l'ajuster : une loupe apparaît sous ton doigt.</p></div>
+        <p class="note">Touche l'image pour placer le repère demandé (garde le doigt appuyé et glisse pour viser avec la loupe). Une fois tous les repères posés, tu peux faire glisser n'importe quel point pour le corriger.</p></div>
       <div class="card calside">
         <div id="cstep"></div>
         <div id="cmini" style="margin:10px 0"></div>
         <div class="row" id="cbtns"></div>
         <p class="muted" id="ccount" style="margin-top:8px"></p>
+        <div class="err" id="cbad" style="margin-top:6px;font-size:14px"></div>
         <div class="row" style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
           ${prev ? `<button class="ghost" id="cprev">Reprendre la dernière calibration</button>` : ""}
           <button class="ghost" id="creset">Tout recommencer</button></div>
@@ -812,7 +832,7 @@ async function viewCalib(m) {
     const cur = curId();
     if (C.step === "points") {
       $("cstep").innerHTML = cur ? `<span class="muted">Repère ${LANDMARKS.findIndex((l) => l.id === cur) + 1} sur ${LANDMARKS.length}</span><h2 style="margin-top:4px">${LANDMARKS.find((l) => l.id === cur).label}</h2>`
-        : `<h2>Repères placés</h2><p class="muted" style="margin-top:4px">Ajoute des points le long des lignes si l'image est déformée (grand angle), sinon valide.</p>`;
+        : `<h2>Repères placés</h2><p class="muted" style="margin-top:4px">Vérifie que les pointillés verts tombent sur les lignes du terrain. Ajoute des points le long des lignes si l'image est déformée (grand angle), sinon valide.</p>`;
       $("cbtns").innerHTML = (cur ? `<button class="ghost" id="cskip" style="border-color:#ffd16b;color:#ffd16b">Pas visible sur l'image</button>` : "") +
         `<button class="ghost" id="cundo" ${C.hist.length ? "" : "disabled"}>Annuler le dernier</button>` +
         (nPts() >= 4 ? `<button class="${cur ? "ghost" : "btn"}" id="clines">Ajouter des points sur les lignes</button>` : "");
@@ -842,6 +862,31 @@ async function viewCalib(m) {
     canvas.width = r.width * dpr; canvas.height = r.height * dpr;
     const c = canvas.getContext("2d"); c.scale(dpr, dpr);
     const X = ([u, v]) => [u * r.width, v * r.height];
+    // aperçu : lignes du terrain recalculées à partir des repères posés
+    const pairs = LANDMARKS.filter((l) => C.pts[l.id]).map((l) => [l.x, l.y, ...C.pts[l.id]]);
+    const H = homography(pairs);
+    C.bad = [];
+    if (H) {
+      // repères suspects : on cherche le terrain qui colle au plus grand nombre de repères (essais sur 4 repères)
+      const lim = Math.max(14, r.width * 0.03), pool = LANDMARKS.filter((l) => C.pts[l.id]);
+      const err = (Hx, l) => { const [pu, pv] = Hx(l.x, l.y), [qu, qv] = C.pts[l.id]; return Math.hypot((pu - qu) * r.width, (pv - qv) * r.height); };
+      if (pool.length >= 5) {
+        let best = null, bestN = 0, bestE = Infinity;
+        const n = pool.length;
+        for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) for (let c2 = b + 1; c2 < n; c2++) for (let d = c2 + 1; d < n; d++) {
+          const Hs = homography([pool[a], pool[b], pool[c2], pool[d]].map((q) => [q.x, q.y, ...C.pts[q.id]]));
+          if (!Hs) continue;
+          const es = pool.map((l) => err(Hs, l)), ins = es.filter((e) => e < lim).length, tot = es.reduce((u, e) => u + Math.min(e, lim), 0);
+          if (ins > bestN || (ins === bestN && tot < bestE)) { bestN = ins; bestE = tot; best = es; }
+        }
+        if (best && bestN >= 4 && bestN < n) pool.forEach((l, i) => { if (best[i] >= lim) C.bad.push(l.id); });
+      }
+      const Hd = (C.bad.length && homography(pool.filter((l) => !C.bad.includes(l.id)).map((l) => [l.x, l.y, ...C.pts[l.id]]))) || H;
+      const segs = [[[0, 0], [10, 0]], [[10, 0], [10, 20]], [[10, 20], [0, 20]], [[0, 20], [0, 0]], [[0, 3.05], [10, 3.05]], [[0, 16.95], [10, 16.95]], [[5, 3.05], [5, 16.95]], [[0, 10], [10, 10]]];
+      c.save(); c.setLineDash([6, 5]); c.lineWidth = 2; c.strokeStyle = "rgba(192,250,92,.85)";
+      for (const [a, b] of segs) { c.beginPath(); for (let k = 0; k <= 20; k++) { const [x, y] = X(Hd(a[0] + (b[0] - a[0]) * k / 20, a[1] + (b[1] - a[1]) * k / 20)); k ? c.lineTo(x, y) : c.moveTo(x, y); } c.stroke(); }
+      c.restore();
+    }
     for (const [id, arr] of Object.entries(C.lignes)) {
       const on = id === C.line && C.step === "lignes";
       if (arr.length > 1) { c.beginPath(); arr.forEach((q, i) => { const [x, y] = X(q); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.strokeStyle = on ? LIME : AMBER; c.lineWidth = 2; c.globalAlpha = 0.7; c.stroke(); c.globalAlpha = 1; }
@@ -850,7 +895,8 @@ async function viewCalib(m) {
     for (const L of LANDMARKS) {
       const q = C.pts[L.id]; if (!q) continue;
       const [x, y] = X(q);
-      c.beginPath(); c.arc(x, y, 12, 0, 7); c.fillStyle = "rgba(0,0,0,.55)"; c.fill(); c.lineWidth = 3; c.strokeStyle = BLUE; c.stroke();
+      const bad = C.bad.includes(L.id);
+      c.beginPath(); c.arc(x, y, 12, 0, 7); c.fillStyle = "rgba(0,0,0,.55)"; c.fill(); c.lineWidth = 3; c.strokeStyle = bad ? "#ff6b6b" : BLUE; c.stroke();
       c.beginPath(); c.arc(x, y, 2.5, 0, 7); c.fillStyle = "#fff"; c.fill();
     }
     if (finger && img.naturalWidth) {   // loupe
@@ -863,12 +909,26 @@ async function viewCalib(m) {
       c.beginPath(); c.arc(lx, ly, R, 0, 7); c.lineWidth = 3; c.strokeStyle = LIME; c.stroke();
       c.beginPath(); c.moveTo(lx - 10, ly); c.lineTo(lx + 10, ly); c.moveTo(lx, ly - 10); c.lineTo(lx, ly + 10); c.lineWidth = 1.5; c.strokeStyle = "#fff"; c.stroke();
     }
+    const curL = C.step === "points" ? LANDMARKS.find((l) => l.id === curId()) : null;
+    const tag = curL ? `Touche : ${curL.label}` : C.step === "lignes" ? `Points sur : ${LINES.find((l) => l.id === C.line).label}` : null;
+    if (tag && !finger) {
+      c.font = "600 13px Inter, system-ui"; const tw = c.measureText(tag).width;
+      c.fillStyle = "rgba(9,14,22,.82)"; c.beginPath(); c.roundRect ? c.roundRect(8, r.height - 34, tw + 20, 26, 8) : c.rect(8, r.height - 34, tw + 20, 26); c.fill();
+      c.fillStyle = LIME; c.textAlign = "left"; c.textBaseline = "middle"; c.fillText(tag, 18, r.height - 21);
+    }
+    const sig = C.bad.join(",");
+    if ($("cbad") && $("cbad").dataset.sig !== sig) {
+      $("cbad").dataset.sig = sig;
+      $("cbad").innerHTML = C.bad.length ? `Ces repères ne collent pas avec les autres (cercle rouge), ils ont peut-être été inversés. Les pointillés verts doivent tomber sur les lignes du terrain.
+        <span class="row" style="margin-top:8px">${C.bad.map((id) => `<button class="ghost" data-redo="${id}" style="border-color:#ff6b6b;color:#ff9b9b">Replacer : ${esc(LANDMARKS.find((l) => l.id === id).label)}</button>`).join("")}</span>` : "";
+      $("cbad").querySelectorAll("[data-redo]").forEach((b) => { b.onclick = () => { delete C.pts[b.dataset.redo]; C.skipped.delete(b.dataset.redo); C.step = "points"; ui(); draw(); box.scrollIntoView({ behavior: "smooth", block: "start" }); }; });
+    }
   }
   const pos = (e) => { const r = box.getBoundingClientRect(); return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)]; };
   function nearest(p) {
     // étape repères : on peut déplacer les repères ; étape lignes : seulement les points de la ligne en cours,
     // avec une zone de prise plus petite pour pouvoir poser des points serrés ou proches d'un coin
-    const r = box.getBoundingClientRect(); let best = null, bd = C.step === "points" ? 28 : 12;
+    const r = box.getBoundingClientRect(); let best = null, bd = C.step === "points" ? (curId() ? 0 : 28) : 12;
     const test = (q, ref) => { const d = Math.hypot((q[0] - p[0]) * r.width, (q[1] - p[1]) * r.height); if (d < bd) { bd = d; best = ref; } };
     if (C.step === "points") for (const [id, q] of Object.entries(C.pts)) test(q, ["pt", id]);
     else (C.lignes[C.line] || []).forEach((q, i) => test(q, ["line", C.line, i]));
