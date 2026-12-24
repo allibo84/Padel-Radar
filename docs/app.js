@@ -582,8 +582,42 @@ function shell(on) {
   $("logout").classList.toggle("hidden", !on || DEMO);
   $("demotag").classList.toggle("hidden", !DEMO);
   $("tabs").innerHTML = TABS.map((t) => `<button data-tab="${t.id}" class="${S.tab === t.id ? "on" : ""}">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${t.icon}"/></svg>${t.label}</button>`).join("");
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${t.icon}"/></svg>${t.label}${t.id === "matchs" ? `<i class="tabdot ${todoCount() ? "" : "hidden"}" id="tabdot">${todoCount()}</i>` : ""}</button>`).join("");
 }
+// Matchs qui attendent David (à calibrer, ou en erreur) : bandeau + pastille, même hors de l'onglet Matchs.
+function todoList() { return (S.matches || []).filter((m) => m.statut === "a_calibrer" || m.statut === "erreur"); }
+function todoCount() { return todoList().length; }
+function pendingHtml() {
+  const L = todoList(), run = (S.matches || []).filter((m) => m.statut === "en_cours" || m.statut === "pret");
+  return L.map((m) => `<button class="card pendband" data-open="${esc(m.id)}"><b>${m.statut === "erreur" ? "Analyse en erreur" : "Nouveau match à calibrer"}</b>
+      <span class="muted">${esc(m.titre || m.fichier)} · ${esc(fmtDate(m.created_at))}</span><span class="go">${m.statut === "erreur" ? "Voir" : "Calibrer"} ›</span></button>`).join("")
+    + run.map((m) => `<button class="card pendband run" data-open="${esc(m.id)}"><b>${m.statut === "pret" ? "En attente du PC" : `Analyse en cours : ${+m.progression || 0} %`}</b>
+      <span class="muted">${esc(m.titre || m.fichier)}</span><span class="go">Voir ›</span></button>`).join("");
+}
+function paintPending() {
+  const b = $("pendband"); if (b) b.innerHTML = pendingHtml();
+  const d = $("tabdot"); if (d) { const n = todoCount(); d.textContent = n; d.classList.toggle("hidden", !n); }
+}
+// Vérification discrète de la liste : toutes les 45 s et au retour sur l'appli (PWA restée ouverte).
+const sig = (L) => L.map((m) => m.id + ":" + m.statut + ":" + (m.progression || 0)).join("|");
+let bgBusy = false;
+async function bgRefresh() {
+  if (DEMO || bgBusy || document.hidden || !S.matches) return;
+  if (!$("tabs") || $("tabs").classList.contains("hidden")) return;
+  bgBusy = true;
+  try {
+    const L = await api.list();
+    if (sig(L) !== sig(S.matches)) {
+      S.matches = L;
+      if (S.tab === "matchs" && !S.pickMode && !document.querySelector("dialog[open]")) viewList();
+      else paintPending();
+    }
+  } catch { /* hors ligne : on réessaiera */ }
+  bgBusy = false;
+}
+setInterval(bgRefresh, 45000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) bgRefresh(); });
+window.addEventListener("focus", bgRefresh);
 function go(tab, opts = {}) {
   S.tab = tab; S.pickMode = false; S.picked.clear();
   if (opts.sec) S.sec = opts.sec;
@@ -620,6 +654,7 @@ function viewLogin(msg) {
 // ====================================================================== //
 async function loadList() {
   try { S.matches = await api.list(); } catch (e) { app.innerHTML = `<p class="err">${esc(e.message)}</p>`; return false; }
+  paintPending();
   return true;
 }
 async function viewList() {
@@ -982,7 +1017,7 @@ async function viewBilan(id) {
   id = id || (S.cur && S.cur.id) || store.get("padel-last", null);
   let m = done.find((x) => x.id === id) || done[0];
   if (!m) {
-    app.innerHTML = `<div class="card center"><h2>Pas encore de bilan</h2><p class="muted" style="margin-top:8px">Dès qu'un match est analysé, son bilan apparaît ici.</p>
+    app.innerHTML = `<div id="pendband">${pendingHtml()}</div><div class="card center"><h2>Pas encore de bilan</h2><p class="muted" style="margin-top:8px">Dès qu'un match est analysé, son bilan apparaît ici.</p>
       <button class="btn" style="margin-top:16px" data-tab="matchs">Voir mes matchs</button></div>`;
     return;
   }
@@ -1019,6 +1054,7 @@ function renderBilan() {
       ${S.matches.filter((x) => x.statut === "termine").length > 1 ? `<select id="pick" aria-label="Changer de match" style="width:auto;max-width:100%">
         ${S.matches.filter((x) => x.statut === "termine").map((x) => `<option value="${esc(x.id)}" ${x.id === m.id ? "selected" : ""}>${esc(fmtDate(x.created_at))} · ${esc(x.titre || x.fichier)}</option>`).join("")}</select>` : ""}
     </div>
+    <div id="pendband">${pendingHtml()}</div>
     <div class="subnav" role="tablist">${SECTIONS.map((x) => `<button role="tab" data-sec="${x.id}" class="${x.id === sec ? "on" : ""}" aria-selected="${x.id === sec}">${x.label}${x.soon ? `<span class="soon">bientôt</span>` : ""}</button>`).join("")}</div>
     <div id="secbody"></div>
     ${DEMO && !m._isLocal ? `<p class="note">Démo : match simulé, aucune vraie donnée.</p>` : ""}

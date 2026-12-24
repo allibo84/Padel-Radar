@@ -210,6 +210,11 @@ dialog::backdrop{background:#03070cc7}
 .center{text-align:center;padding:48px 10px}
 .login{max-width:400px;margin:40px auto;display:grid;gap:12px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.pendband{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;width:100%;text-align:left;margin-bottom:10px;border-color:#6b5a1f;background:linear-gradient(120deg,#2a2410,var(--card) 65%);cursor:pointer;color:var(--txt,inherit)}
+.pendband b{color:#ffd16b;flex:1 1 100%}.pendband.run{border-color:var(--line);background:var(--card)}.pendband.run b{color:var(--lime)}
+.pendband .muted{flex:1 1 200px}.pendband .go{color:var(--lime);font-weight:600}
+.tabdot{font-style:normal;background:#ffd16b;color:#10141f;font-size:11px;font-weight:700;border-radius:9px;min-width:18px;height:18px;line-height:18px;padding:0 5px;margin-left:6px;display:inline-block;text-align:center}
+@media(max-width:760px){.tabdot{position:absolute;top:4px;left:calc(50% + 6px);margin:0}}
 </style>
 </head>
 <body>
