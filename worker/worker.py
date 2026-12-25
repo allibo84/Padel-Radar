@@ -24,7 +24,7 @@ import time
 import threading
 import traceback
 from argparse import Namespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import low_impact
@@ -40,6 +40,7 @@ from dotenv import load_dotenv
 from supabase import create_client
 
 import archive_results as ar
+import deux_cameras as dc
 import padel_tracker as pt
 
 HERE = Path(__file__).resolve().parent
@@ -69,6 +70,9 @@ UPLOAD_ON = env("PADEL_UPLOAD", "1") == "1"          # reception des videos du t
 UPLOAD_PORT = int(env("PADEL_UPLOAD_PORT", "8765"))
 UPLOAD_MAX = int(float(env("PADEL_UPLOAD_MAX_GO", "20")) * 2**30)
 PUBLISHABLE_KEY = env("PADEL_SUPABASE_PUBLISHABLE_KEY", "")  # sinon lue dans docs/config.js
+
+DUO = env("PADEL_DEUX_CAMERAS", "1") == "1"         # fusion de deux telephones, 0 = non
+DUO_DAYS = 3        # les deux videos d'un match arrivent a moins de 3 jours d'ecart
 
 BUCKET = "padel"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv"}
@@ -145,6 +149,27 @@ def match_for_file(name):
     return STATE["enregistres"].get(name)
 
 
+def _copie_finie(f, calme_s=30):
+    """Copie terminee : rien d'ecrit depuis 30 s et personne n'a le fichier ouvert
+    (copie USB ou reseau encore en cours = ouverture exclusive refusee)."""
+    try:
+        if time.time() - f.stat().st_mtime < calme_s:
+            return False
+    except OSError:
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.restype = wintypes.HANDLE
+    h = k32.CreateFileW(str(f), 0x80000000, 0, None, 3, 0x80, None)  # GENERIC_READ, aucun partage
+    if h in (None, wintypes.HANDLE(-1).value):
+        return False
+    k32.CloseHandle(h)
+    return True
+
+
 def stable_new_videos(state):
     """Videos dont la taille n'a pas bouge depuis le passage precedent."""
     ready = []
@@ -160,7 +185,10 @@ def stable_new_videos(state):
             size = f.stat().st_size
         except OSError:
             continue
-        if size > 0 and (_sizes.get(f.name) == size or f.name in UPLOADED):
+        if f.name in UPLOADED:
+            if size > 0:
+                ready.append(f)
+        elif size > 0 and _sizes.get(f.name) == size and _copie_finie(f):
             ready.append(f)
         _sizes[f.name] = size
     return ready
@@ -218,6 +246,72 @@ def register_video(f, state):
 # --------------------------------------------------------------------------- #
 # Etape 2 : analyse des matchs calibres
 # --------------------------------------------------------------------------- #
+def archive_results(row, out_dir, suffix=""):
+    """Copie sur la Freebox ; ne fait jamais echouer l'analyse."""
+    if not RESULTS_ARCHIVE:
+        return
+    try:
+        import re
+        titre = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_",
+                       str(row.get("titre") or Path(row["fichier"]).stem)).strip(" .")[:60]
+        ar.archive(out_dir, ar.default_name(f"{titre}_{row['id'][:8]}{suffix}"), RESULTS_ARCHIVE,
+                   PENDING_ARCHIVE, log)
+    except Exception:
+        log.error("Archive des resultats :\n" + traceback.format_exc())
+
+
+def _duo_partner(row):
+    """Match avec lequel celui-ci est deja fusionne, ou None."""
+    st = row.get("stats") or {}
+    return st.get("fusionne_dans") or ((st.get("meta") or {}).get("deux_cameras") or {}).get("avec")
+
+
+def fuse_with_other_phone(match_id):
+    """Cherche, parmi les matchs recents, la video de l'autre telephone (meme son) et fusionne.
+
+    Le match garde est celui deja complete sur la page (noms, score), sinon le premier arrive.
+    L'autre garde ses propres stats dans la base avec "fusionne_dans" : la page le masque, pour
+    ne pas compter le match deux fois. Une erreur ici ne touche pas aux analyses deja faites."""
+    try:
+        row = sb.table(TABLE).select("*").eq("id", match_id).single().execute().data
+        since = datetime.fromisoformat(row["created_at"]) - timedelta(days=DUO_DAYS)
+        others = (sb.table(TABLE).select("*").eq("owner", OWNER).eq("statut", "termine")
+                  .neq("id", match_id).gte("created_at", since.isoformat())
+                  .order("created_at", desc=True).execute().data)
+        for other in others:
+            if _duo_partner(other) not in (None, match_id):
+                continue
+            if not (RESULTS_DIR / other["id"] / "detections.npz").exists() or not local_video(other["id"]):
+                continue
+            a, b = sorted((row, other), key=lambda r: (not r.get("infos"), r["created_at"]))
+            log.info(f"Deux telephones ? {a['fichier']} + {b['fichier']}")
+            out = RESULTS_DIR / f"{a['id']}_deux"
+            try:
+                stats = dc.fusionner(RESULTS_DIR / a["id"], RESULTS_DIR / b["id"], out,
+                                     local_video(a["id"]), local_video(b["id"]), titre=a["fichier"])
+            except dc.SonDifferent as e:
+                log.info(f"  -> non : {e}")
+                continue
+            except dc.FusionImpossible as e:
+                log.warning(f"  -> fusion impossible : {e}")
+                update_match(match_id, message=f"Les deux vid\u00e9os n'ont pas pu \u00eatre fusionn\u00e9es : {e}")
+                continue
+            stats["meta"]["deux_cameras"]["avec"] = b["id"]
+            (out / "stats.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False, default=float),
+                                            encoding="utf-8")
+            heat = upload(f"{OWNER}/{a['id']}/heatmaps.png", (out / "heatmaps.png").read_bytes(), "image/png")
+            pos = upload(f"{OWNER}/{a['id']}/positions.csv.gz",
+                         gzip.compress((out / "positions.csv").read_bytes()), "application/gzip")
+            update_match(a["id"], stats=json.loads(json.dumps(stats, default=float)), message=None,
+                         heatmap_path=heat, positions_path=pos)
+            update_match(b["id"], stats={**(b.get("stats") or {}), "fusionne_dans": a["id"]}, message=None)
+            archive_results(a, out, "_deux_telephones")
+            log.info(f"  -> fusionne : {stats['meta']['deux_cameras']}")
+            return
+    except Exception:
+        log.error("Fusion de deux telephones :\n" + traceback.format_exc())
+
+
 def analyse_match(row):
     match_id = row["id"]
     video = local_video(match_id)
@@ -289,15 +383,7 @@ def analyse_match(row):
                      heatmap_path=heat, positions_path=pos)
         log.info("  -> termine")
 
-        if RESULTS_ARCHIVE:  # ne fait jamais echouer l'analyse (erreurs gerees dedans)
-            try:
-                import re
-                titre = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_",
-                               str(row.get("titre") or Path(row["fichier"]).stem)).strip(" .")[:60]
-                ar.archive(out_dir, ar.default_name(f"{titre}_{match_id[:8]}"), RESULTS_ARCHIVE,
-                           PENDING_ARCHIVE, log)
-            except Exception:
-                log.error("Archive des resultats :\n" + traceback.format_exc())
+        archive_results(row, out_dir)
 
         if video.parent != VIDEOS_DIR:
             pass  # video deja archivee
@@ -306,6 +392,8 @@ def analyse_match(row):
             shutil.move(str(video), str(Path(ARCHIVE) / f"{match_id}_{row['fichier']}"))
         else:
             video.unlink()
+        if DUO:
+            fuse_with_other_phone(match_id)
     except Exception as e:
         log.error("  -> erreur\n" + traceback.format_exc())
         update_match(match_id, statut="erreur", message=f"Erreur d'analyse : {e}")
