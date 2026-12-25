@@ -421,6 +421,8 @@ const api = DEMO ? (() => {
   };
 })() : (() => {
   sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
+  // 2 téléphones : la 2e vidéo est fusionnée dans le match de la 1re, on ne la compte pas deux fois
+  const hideMerged = (L) => { const ids = new Set(L.map((m) => m.id)); return L.filter((m) => m.statut !== "termine" || !ids.has(m.stats?.fusionne_dans)); };
   const withInfos = (m) => { if (!("infos" in m) || !m.infos) m.infos = store.get("padel-infos-" + m.id, null) || m.infos || null; return m; };
   return {
     async session() { const { data } = await sb.auth.getSession(); return !!data.session; },
@@ -429,7 +431,7 @@ const api = DEMO ? (() => {
     async list() {
       const { data, error } = await sb.from("padel_matches").select("*").order("created_at", { ascending: false });
       if (error) throw error;
-      return data.map(withInfos);
+      return hideMerged(data.map(withInfos));
     },
     async get(id) { const { data, error } = await sb.from("padel_matches").select("*").eq("id", id).single(); if (error) throw error; return withInfos(data); },
     async update(id, f) { const { error } = await sb.from("padel_matches").update(f).eq("id", id); return error ? error.message : null; },
@@ -1050,10 +1052,12 @@ function renderBilan() {
   app.innerHTML = `
     <div class="mhead"><div><h1>${esc(m.titre || m.fichier)}</h1>
       <div class="meta"><span>${esc(fmtDate(m.created_at))} · ${esc(fmtTime(m.created_at))}</span><span>${fmtDur(st.duree_analysee_s)} analysées</span>
+      ${st.meta?.deux_cameras ? `<span class="badge b-termine">2 téléphones</span>` : ""}
       ${inf.score ? `<span class="score">${esc(inf.score)}</span>` : `<button class="ghost" style="min-height:30px;padding:0 10px;font-size:13px" data-act="edit">+ score et joueurs</button>`}</div></div>
       ${S.matches.filter((x) => x.statut === "termine").length > 1 ? `<select id="pick" aria-label="Changer de match" style="width:auto;max-width:100%">
         ${S.matches.filter((x) => x.statut === "termine").map((x) => `<option value="${esc(x.id)}" ${x.id === m.id ? "selected" : ""}>${esc(fmtDate(x.created_at))} · ${esc(x.titre || x.fichier)}</option>`).join("")}</select>` : ""}
     </div>
+    ${m.message ? `<p class="muted">${esc(m.message)}</p>` : ""}
     <div id="pendband">${pendingHtml()}</div>
     <div class="subnav" role="tablist">${SECTIONS.map((x) => `<button role="tab" data-sec="${x.id}" class="${x.id === sec ? "on" : ""}" aria-selected="${x.id === sec}">${x.label}${x.soon ? `<span class="soon">bientôt</span>` : ""}</button>`).join("")}</div>
     <div id="secbody"></div>

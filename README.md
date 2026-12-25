@@ -72,3 +72,15 @@ Il reste à faire dans le tableau de bord :
 - Si le PC s'éteint pendant une analyse, elle repart du début au redémarrage du worker.
 - Journal du worker : `PADEL_WORK\worker.log`.
 - Test manuel sans Supabase : `python padel_tracker.py match.mp4 --max-seconds 60 --annotate`.
+
+## Deux téléphones
+
+Un téléphone derrière chaque fond, au centre et en hauteur. Chaque vidéo est envoyée et calibrée
+séparément, vue depuis son propre téléphone (ne pas réutiliser la calibration de l'autre).
+Quand les deux analyses sont finies, `worker/deux_cameras.py` reconnaît les deux vidéos au son,
+les cale dans le temps et fusionne les positions. La page affiche alors un seul match.
+
+- Il faut `ffmpeg` et `ffprobe` dans le PATH du PC, et du son dans les deux vidéos.
+- Les analyses de chaque téléphone restent dans `PADEL_WORK/resultats`, la fusion dans `<id>_deux`.
+- `PADEL_DEUX_CAMERAS=0` dans `.env` désactive la fusion.
+- Test : `python worker/tests/test_deux_cameras.py`
