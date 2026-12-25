@@ -562,6 +562,7 @@ const partnerOf = (s) => s ^ 1;
 function colorOf(s, m = S.cur) {
   const moi = infos(m).moi;
   if (s === moi) return LIME;
+  if (noTeams(m)) return [BLUE, CORAL, AMBER][[0, 1, 2, 3].filter((k) => k !== moi).indexOf(s)];
   if (s === partnerOf(moi)) return BLUE;
   const opp = [0, 1, 2, 3].filter((k) => k >> 1 !== moi >> 1);
   return s === opp[0] ? CORAL : AMBER;
@@ -570,6 +571,20 @@ const teamName = (ti) => {
   const moi = me();
   return (moi >> 1) === ti ? "Ton équipe" : "Adversaires";
 };
+// Partenaires qui changent pendant la vidéo (stats.periodes / equipes_non_applicables)
+const noTeams = (m = S.cur) => !!m?.stats?.equipes_non_applicables;
+const slotOfJ = (j) => { const r = /^J([1-4])/.exec(String(j)); return r ? +r[1] - 1 : null; };
+function periodsHtml(m = S.cur, compact = false) {
+  const P = (m?.stats?.periodes || []).filter((p) => p && Array.isArray(p.paires));
+  if (!P.length || (P.length < 2 && !noTeams(m))) return "";
+  const moi = infos(m).moi;
+  const pair = (pr) => pr.map((j) => { const k = slotOfJ(j); return k == null ? esc(j) : `<b style="color:${k === moi ? LIME : "inherit"}">${esc(nameOf(k, m))}</b>`; }).join(" + ");
+  const reason = Object.values(m.stats.equipes || {}).find((e) => e?.raison)?.raison;
+  return `<div class="card periods"><h3>Qui joue avec qui</h3>
+    ${noTeams(m) && !compact ? `<p class="muted" style="margin-top:4px">Les partenaires changent pendant la vidéo, donc les stats d'équipe (alignement, écarts, séquences) ne s'appliquent pas à ce match.${reason ? " " + esc(reason) : ""}</p>` : ""}
+    <div class="plist">${P.map((p) => `<div class="prow"><span class="tnum muted">${mmss(p.debut_s || 0)} – ${mmss(p.fin_s || 0)}</span>
+      <span>${(p.paires || []).map(pair).join(` <span class="muted">contre</span> `)}</span></div>`).join("")}</div></div>`;
+}
 function stopPoll() { clearInterval(S.poll); S.poll = null; }
 function poll(fn, ms) { stopPoll(); S.poll = setInterval(fn, DEMO ? 1200 : ms); }
 
@@ -1112,7 +1127,7 @@ function facts() {
   if (r1 === 0) out.push([LIME, `Tu es le joueur qui a le plus couru : <b>${nf(p.distance_m)} m</b>.`]);
   else if (r1 === 3) out.push([CORAL, `Tu es celui qui a le moins couru (${nf(p.distance_m)} m).`]);
   const z = p.zones_pct || {}, rp = pl[partnerOf(moi)];
-  if (rp) {
+  if (rp && !noTeams()) {
     const dv = (z.volee || 0) - (rp.zones_pct?.volee || 0);
     if (Math.abs(dv) >= 5) out.push([dv > 0 ? LIME : CORAL, `Au filet, tu passes <b>${nf(z.volee)} %</b> du temps, ${dv > 0 ? "plus" : "moins"} que ${name(partnerOf(moi))} (${nf(rp.zones_pct?.volee)} %).`]);
   }
@@ -1120,7 +1135,7 @@ function facts() {
   const rt = rank((q) => q.zones_pct?.transition, false);
   if (rt === 0 && (z.transition || 0) < 20) out.push([LIME, `C'est toi qui restes le moins en zone de transition (${nf(z.transition)} %).`]);
   const tm = teamsOf(S.cur.stats)[moi >> 1];
-  if (tm?.temps_alignes_pct != null) out.push([tm.temps_alignes_pct >= 55 ? LIME : CORAL, `Avec ${name(partnerOf(moi))}, vous êtes alignés <b>${nf(tm.temps_alignes_pct)} %</b> du temps (moins de 1,5 m d'écart en profondeur).`]);
+  if (!noTeams() && tm?.temps_alignes_pct != null) out.push([tm.temps_alignes_pct >= 55 ? LIME : CORAL, `Avec ${name(partnerOf(moi))}, vous êtes alignés <b>${nf(tm.temps_alignes_pct)} %</b> du temps (moins de 1,5 m d'écart en profondeur).`]);
   const d = S.der?.P[moi];
   if (d?.debut && d?.fin) { const c = pctChange(d.fin, d.debut); if (Math.abs(c) >= 6) out.push([c > 0 ? LIME : CORAL, `En fin de match tu cours ${c > 0 ? "plus" : "moins"} qu'au début (${c > 0 ? "+" : ""}${nf(c)} % de distance par minute).`]); }
   return out.slice(0, 4);
@@ -1134,7 +1149,7 @@ function secResume() {
       <p class="muted" style="margin-top:4px">Relie les 4 joueurs détectés à tes profils pour suivre leur progression d'un match à l'autre.</p></div>
       <div class="row" id="whoimgs" style="gap:6px">${[0, 1, 2, 3].map((k) => avatar(k, null, 44)).join("")}</div>
       <button class="btn" data-act="edit">Choisir les joueurs</button></div>` : "";
-  return `${who}
+  return `${who}${periodsHtml(S.cur, true)}
     <div class="sec"><h2>${isMe ? "Ton match" : esc(nameOf(s))}</h2></div>
     ${chips(s)}
     <div class="grid g4 tiles" style="margin-top:12px">
@@ -1144,7 +1159,7 @@ function secResume() {
       ${tile("En transition", nf(z.transition), "%", "placement", H((q) => q.zones_pct?.transition, -1, "pts"))}
       ${tile("Montées au filet", d ? nf(d.montees.length) : "–", "", "placement")}
       ${tile("Accélérations", d ? nf(d.sprints) : "–", "> 14 km/h", "physique")}
-      ${tile("Alignés avec le partenaire", nf(tm.temps_alignes_pct), "%", "equipe")}
+      ${noTeams() ? "" : tile("Alignés avec le partenaire", nf(tm.temps_alignes_pct), "%", "equipe")}
       ${tile("Distance par minute", nf(p.distance_par_min_m), "m", "physique")}
     </div>
     ${posNote()}
@@ -1154,7 +1169,7 @@ function secResume() {
         <p class="note">Constats tirés uniquement des positions mesurées, sans avis sur la technique.</p>
         <button class="ghost" style="margin-top:12px" data-sec="video">▶ Revoir le match en 2D</button></div>
       <div class="card"><div class="row" style="justify-content:space-between"><h2>Profil</h2>
-        <select id="cmp" style="width:auto"><option value="partenaire" ${S.cmp === "partenaire" ? "selected" : ""}>vs partenaire</option>
+        <select id="cmp" style="width:auto"><option value="partenaire" ${S.cmp === "partenaire" ? "selected" : ""}>vs ${noTeams() ? esc(nameOf(s ^ 1)) : "partenaire"}</option>
           <option value="adv1" ${S.cmp === "adv1" ? "selected" : ""}>vs ${esc(nameOf(s >> 1 ? 0 : 2))}</option>
           <option value="adv2" ${S.cmp === "adv2" ? "selected" : ""}>vs ${esc(nameOf(s >> 1 ? 1 : 3))}</option>
           <option value="aucun" ${S.cmp === "aucun" ? "selected" : ""}>seul</option></select></div>
@@ -1246,7 +1261,8 @@ function secEquipe() {
     ["Montées synchronisées", (t, d) => d?.synchro, "%", 0],
   ];
   const seqs = S.der?.seqs || [];
-  return `<div class="sec"><h2>Équipe</h2></div>
+  if (noTeams()) return `<div class="sec"><h2>Équipe</h2></div>${periodsHtml()}`;
+  return `<div class="sec"><h2>Équipe</h2></div>${periodsHtml()}
     <div class="card"><div class="hb" style="grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr);gap:10px 14px">
       <span></span>${order.map((ti) => `<b style="text-align:left;color:${ti === mine ? LIME : CORAL}">${teamName(ti)}<br><span class="muted" style="font-weight:500">${esc(nameOf(ti * 2))} + ${esc(nameOf(ti * 2 + 1))}</span></b>`).join("")}
       ${rows.map(([lab, f, u, dec]) => {
@@ -1323,7 +1339,7 @@ function secVideo() {
           : `<p class="muted" style="margin-top:6px">Ouvre le fichier vidéo du match : il est lu sur cet appareil, rien n'est envoyé. Les séquences ci-dessous t'y emmènent directement.</p>
             <label class="btn" style="margin-top:12px;display:inline-flex;align-items:center;border-radius:12px;min-height:44px;padding:0 16px;font-weight:600;cursor:pointer">Ouvrir la vidéo<input type="file" id="rfile" accept="video/*" class="hidden"></label>`}
           <p class="note">Meilleurs échanges automatiques et filtres par type de frappe : bientôt, avec la détection de balle.</p></div>
-        <div><h3 style="margin:4px 0 10px">Séquences à revoir</h3>${seqHtml(S.der?.seqs || []).replace('class="seqs"', 'class="seqs one"')}</div>
+        <div>${noTeams() ? periodsHtml(S.cur, true) : `<h3 style="margin:4px 0 10px">Séquences à revoir</h3>${seqHtml(S.der?.seqs || []).replace('class="seqs"', 'class="seqs one"')}`}</div>
       </div></div>`;
 }
 
